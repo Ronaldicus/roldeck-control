@@ -12,6 +12,10 @@
   button, input { width: 100%; min-height: 3.5rem; border-radius: .6rem; border: 1px solid var(--line); font: inherit; }
   input { padding: 0 1rem; margin: .3rem 0 .8rem; }
   button { font-weight: 600; color: #fff; background: var(--water); cursor: pointer; }
+  details { margin-top: 1.5rem; }
+  summary { min-height: 2.5rem; cursor: pointer; }
+  input[type=file] { padding: .9rem 1rem; }
+  progress { width: 100%; }
   button:disabled { opacity: .4; cursor: default; }
   button:focus-visible, input:focus-visible { outline: 3px solid #f0a020; outline-offset: 2px; }
   #stop { min-height: 6rem; margin: .8rem 0; font-size: 1.6rem; background: var(--stop); }
@@ -38,20 +42,40 @@
     <button id="close" type="button">Close</button>
   </div>
   <p>Only move the roldeck when you can see it and nobody is in the water. It stops if this page closes or loses the connection.</p>
+  <details id="update">
+    <summary>Firmware update</summary>
+    <p>Installed version: <span id="version">unknown</span></p>
+    <label for="file">Update file (roldeck-update.rdu)</label>
+    <input id="file" type="file">
+    <button id="install" type="button">Send update</button>
+    <progress id="progress" max="1" value="0" hidden></progress>
+  </details>
 </main>
 <script>
 // Same numbers as in include/BluetoothLink.h
 const SERVICE = "7a1e0001-5c3b-4f0e-9d52-3b6f2c8e41d7";
 const COMMAND = "7a1e0002-5c3b-4f0e-9d52-3b6f2c8e41d7";
 const STATUS = "7a1e0003-5c3b-4f0e-9d52-3b6f2c8e41d7";
+const FIRMWARE = "7a1e0004-5c3b-4f0e-9d52-3b6f2c8e41d7";
+const VERSION = "7a1e0005-5c3b-4f0e-9d52-3b6f2c8e41d7";
+const CHUNK = 180;  // MAX_FIRMWARE_LENGTH
 const KEEP_ALIVE_MS = 500;
 // Same order as in RemoteControl.h and RoldeckController.h
 const MOTOR = ["Stopped", "Opening", "Closing"];
 const MESSAGES = ["", "Stopped: no encoder pulses", "Stopped: wrong direction", "Positions saved", "Nothing saved"];
+// Same order as UpdateState in FirmwareUpdate.h
+const UPDATES = ["", "Sending update. Keep this page open.", "Checking the update...",
+  "Switch the motor power OFF. Then press Program on the roldeck.",
+  "Installing. Keep the motor power OFF. Wait until the display shows the normal screen, then connect again.",
+  "This is not an update file for the roldeck.", "Update refused: the signature is wrong.",
+  "Update failed: the roldeck could not store or install it.", "Update stopped: it took too long.",
+  "Update cancelled.", "Not possible now. Stop the motor first."];
+const RECEIVING = 1, INSTALLING = 4;
 const LOCKED = 0, UNLOCKED = 1, WRONG_PIN = 2, BLOCKED = 3;
 
 const $ = (id) => document.getElementById(id);
 let device = null, command = null, waiting = null, sending = false;
+let firmware = null, updateState = 0, uploading = false;
 
 function show(text) { $("text").textContent = text; }
 
@@ -83,6 +107,10 @@ async function sendWaiting() {
 
 function showStatus(data) {
   const [access, motor, mode, message, percent] = [0, 1, 2, 3, 4].map((i) => data.getUint8(i));
+  const newUpdateState = data.byteLength > 5 ? data.getUint8(5) : 0;
+  const updateChanged = newUpdateState !== updateState;
+  updateState = newUpdateState;
+  const updating = updateState >= RECEIVING && updateState <= INSTALLING;
   $("login").hidden = access === UNLOCKED;
   $("controls").hidden = access !== UNLOCKED;
   if (access !== UNLOCKED) {
@@ -92,7 +120,13 @@ function showStatus(data) {
   }
   const known = percent <= 100;
   $("fill").style.width = (known ? percent : 0) + "%";
-  $("open").disabled = $("close").disabled = mode !== 0 || !known;
+  $("open").disabled = $("close").disabled = mode !== 0 || !known || updating;
+  $("install").disabled = mode !== 0 || motor !== 0 || updating || uploading || !firmware;
+  if (!updating) $("progress").hidden = true;
+  if (updating || (updateState && updateChanged)) {
+    show(UPDATES[updateState]);
+    return;
+  }
   if (mode !== 0) show("Programming with the buttons on the roldeck");
   else if (message) show(MESSAGES[message]);
   else if (percent === 254) show("Not calibrated. Program the positions first.");
@@ -101,12 +135,16 @@ function showStatus(data) {
 }
 
 function disconnected() {
+  const installing = updateState === INSTALLING;
   command = null;
+  firmware = null;
   waiting = null;
+  updateState = 0;
+  $("progress").hidden = true;
   $("login").hidden = false;
   $("controls").hidden = true;
   $("connect").disabled = false;
-  show("Not connected");
+  show(installing ? UPDATES[INSTALLING] : "Not connected");
 }
 
 async function connect() {
@@ -120,7 +158,50 @@ async function connect() {
   status.addEventListener("characteristicvaluechanged", (event) => showStatus(event.target.value));
   await status.startNotifications();
   showStatus(await status.readValue());
+  // Firmware before version 1.1 has no updates
+  try {
+    const version = await (await service.getCharacteristic(VERSION)).readValue();
+    $("version").textContent = new TextDecoder().decode(version).replace(/\0/g, "");
+    firmware = await service.getCharacteristic(FIRMWARE);
+  } catch (error) {
+    firmware = null;
+  }
   command = await service.getCharacteristic(COMMAND);
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function sendUpdate(file) {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const text = new TextDecoder().decode(data.subarray(0, 24));
+  if (!text.startsWith("RDU1")) {
+    show(UPDATES[5]);
+    return;
+  }
+  const version = text.slice(8).replace(/\0/g, "");
+  if (!confirm(`Replace version ${$("version").textContent} with version ${version}?`)) return;
+
+  uploading = true;
+  $("install").disabled = true;
+  try {
+    while (sending) await pause(20);
+    sending = true;  // Keeps other commands waiting: one write at a time
+    updateState = 0;
+    await command.writeValueWithResponse(new TextEncoder().encode("U"));
+    // The first time the roldeck formats its storage, which takes a while
+    for (let i = 0; i < 450 && command && updateState === 0; i++) await pause(100);
+    $("progress").hidden = false;
+    for (let i = 0; i < data.length && command && updateState === RECEIVING && waiting !== "S"; i += CHUNK) {
+      await firmware.writeValueWithResponse(data.subarray(i, i + CHUNK));
+      $("progress").value = (i + CHUNK) / data.length;
+    }
+  } catch (error) {
+    if (command) device.gatt.disconnect();
+    show("Sending the update failed. Connect and try again.");
+  }
+  uploading = false;
+  sending = false;
+  if (waiting) sendWaiting();
 }
 
 $("login").addEventListener("submit", async (event) => {
@@ -139,6 +220,12 @@ $("login").addEventListener("submit", async (event) => {
 $("open").addEventListener("click", () => send("O"));
 $("close").addEventListener("click", () => send("C"));
 $("stop").addEventListener("click", () => send("S"));
+
+$("install").addEventListener("click", () => {
+  const file = $("file").files[0];
+  if (file) sendUpdate(file);
+  else show("Choose the update file first.");
+});
 
 // No signal from a hidden page: the roldeck then stops by itself
 setInterval(() => { if (!document.hidden) send("K"); }, KEEP_ALIVE_MS);
