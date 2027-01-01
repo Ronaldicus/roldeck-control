@@ -75,7 +75,7 @@ const LOCKED = 0, UNLOCKED = 1, WRONG_PIN = 2, BLOCKED = 3;
 
 const $ = (id) => document.getElementById(id);
 let device = null, command = null, waiting = null, sending = false;
-let firmware = null, updateState = 0, uploading = false;
+let firmware = null, updateState = 0, uploading = false, canInstall = false;
 
 function show(text) { $("text").textContent = text; }
 
@@ -121,7 +121,8 @@ function showStatus(data) {
   const known = percent <= 100;
   $("fill").style.width = (known ? percent : 0) + "%";
   $("open").disabled = $("close").disabled = mode !== 0 || !known || updating;
-  $("install").disabled = mode !== 0 || motor !== 0 || updating || uploading || !firmware;
+  canInstall = mode === 0 && motor === 0 && !updating && firmware !== null;
+  $("install").disabled = !canInstall || uploading;
   if (!updating) $("progress").hidden = true;
   if (updating || (updateState && updateChanged)) {
     show(UPDATES[updateState]);
@@ -201,6 +202,7 @@ async function sendUpdate(file) {
   }
   uploading = false;
   sending = false;
+  $("install").disabled = !canInstall;
   if (waiting) sendWaiting();
 }
 
