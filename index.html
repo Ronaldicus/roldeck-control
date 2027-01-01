@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roldeck</title>
+<style>
+  :root { color-scheme: light dark; --water: #0b6e8f; --stop: #c22f2f; --line: #8886; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 26rem; padding: 1.5rem 1rem; font: 1.1rem/1.4 system-ui, sans-serif; }
+  h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+  button, input { width: 100%; min-height: 3.5rem; border-radius: .6rem; border: 1px solid var(--line); font: inherit; }
+  input { padding: 0 1rem; margin: .3rem 0 .8rem; }
+  button { font-weight: 600; color: #fff; background: var(--water); cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #f0a020; outline-offset: 2px; }
+  #stop { min-height: 6rem; margin: .8rem 0; font-size: 1.6rem; background: var(--stop); }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
+  #bar { height: 1.4rem; border: 1px solid var(--line); border-radius: .4rem; overflow: hidden; }
+  #fill { height: 100%; width: 0; background: var(--water); }
+  #text { min-height: 3em; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Roldeck</h1>
+<form id="login">
+  <label for="pin">PIN code</label>
+  <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="19" required>
+  <button id="connect">Connect</button>
+</form>
+<p id="text" role="status"></p>
+<main id="controls" hidden>
+  <div id="bar"><div id="fill"></div></div>
+  <button id="stop" type="button">STOP</button>
+  <div class="row">
+    <button id="open" type="button">Open</button>
+    <button id="close" type="button">Close</button>
+  </div>
+  <p>Only move the roldeck when you can see it and nobody is in the water. It stops if this page closes or loses the connection.</p>
+</main>
+<script>
+// Same numbers as in include/BluetoothLink.h
+const SERVICE = "7a1e0001-5c3b-4f0e-9d52-3b6f2c8e41d7";
+const COMMAND = "7a1e0002-5c3b-4f0e-9d52-3b6f2c8e41d7";
+const STATUS = "7a1e0003-5c3b-4f0e-9d52-3b6f2c8e41d7";
+const KEEP_ALIVE_MS = 500;
+// Same order as in RemoteControl.h and RoldeckController.h
+const MOTOR = ["Stopped", "Opening", "Closing"];
+const MESSAGES = ["", "Stopped: no encoder pulses", "Stopped: wrong direction", "Positions saved", "Nothing saved"];
+const LOCKED = 0, UNLOCKED = 1, WRONG_PIN = 2, BLOCKED = 3;
+
+const $ = (id) => document.getElementById(id);
+let device = null, command = null, waiting = null, sending = false;
+
+function show(text) { $("text").textContent = text; }
+
+// Bluetooth allows one write at a time. Only the newest command waits, and
+// nothing may replace a waiting Stop.
+function send(text) {
+  if (!command || waiting === "S" || (text === "K" && (sending || waiting))) return;
+  waiting = text;
+  if (!sending) sendWaiting();
+}
+
+async function sendWaiting() {
+  sending = true;
+  while (waiting && command) {
+    const text = waiting;
+    waiting = null;
+    try {
+      await command.writeValueWithResponse(new TextEncoder().encode(text));
+    } catch (error) {
+      waiting = null;
+      if (command) {
+        show("Sending failed. Connect again.");
+        device.gatt.disconnect();
+      }
+    }
+  }
+  sending = false;
+}
+
+function showStatus(data) {
+  const [access, motor, mode, message, percent] = [0, 1, 2, 3, 4].map((i) => data.getUint8(i));
+  $("login").hidden = access === UNLOCKED;
+  $("controls").hidden = access !== UNLOCKED;
+  if (access !== UNLOCKED) {
+    show({ [LOCKED]: "Connected. Enter the PIN code.", [WRONG_PIN]: "Wrong PIN code.",
+           [BLOCKED]: "Too many wrong PIN codes. Wait one minute." }[access]);
+    return;
+  }
+  const known = percent <= 100;
+  $("fill").style.width = (known ? percent : 0) + "%";
+  $("open").disabled = $("close").disabled = mode !== 0 || !known;
+  if (mode !== 0) show("Programming with the buttons on the roldeck");
+  else if (message) show(MESSAGES[message]);
+  else if (percent === 254) show("Not calibrated. Program the positions first.");
+  else if (percent === 255) show("Position unknown. Program the positions first.");
+  else show(`${MOTOR[motor]}, ${percent}% closed`);
+}
+
+function disconnected() {
+  command = null;
+  waiting = null;
+  $("login").hidden = false;
+  $("controls").hidden = true;
+  $("connect").disabled = false;
+  show("Not connected");
+}
+
+async function connect() {
+  device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+  device.removeEventListener("gattserverdisconnected", disconnected);
+  device.addEventListener("gattserverdisconnected", disconnected);
+  show("Connecting...");
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE);
+  const status = await service.getCharacteristic(STATUS);
+  status.addEventListener("characteristicvaluechanged", (event) => showStatus(event.target.value));
+  await status.startNotifications();
+  showStatus(await status.readValue());
+  command = await service.getCharacteristic(COMMAND);
+}
+
+$("login").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("connect").disabled = true;
+  try {
+    if (!command) await connect();
+    send("P" + $("pin").value);
+    $("pin").value = "";
+  } catch (error) {
+    if (device && device.gatt.connected) device.gatt.disconnect();
+    show(error.name === "NotFoundError" ? "No roldeck chosen." : "Connecting failed: " + error.message);
+  }
+  $("connect").disabled = false;
+});
+$("open").addEventListener("click", () => send("O"));
+$("close").addEventListener("click", () => send("C"));
+$("stop").addEventListener("click", () => send("S"));
+
+// No signal from a hidden page: the roldeck then stops by itself
+setInterval(() => { if (!document.hidden) send("K"); }, KEEP_ALIVE_MS);
+
+if (!navigator.bluetooth) {
+  $("connect").disabled = true;
+  show("This browser has no Bluetooth. Use Chrome or Edge, or the Bluefy app on an iPhone.");
+}
+</script>
+</body>
+</html>
